@@ -102,6 +102,7 @@ function nextHref(json: Record<string, unknown>): string | null {
 export async function fetchSellerAds(
   sellerId: string,
   auth: string,
+  opts: { omitCustomerId?: boolean } = {},
 ): Promise<SellerAdsResult> {
   const ads: SellerAd[] = [];
   const seen = new Set<string>();
@@ -220,7 +221,8 @@ export async function fetchSearchAds(
     if (Date.now() - startedAt >= 90_000) {
       return { ads, pages: page - 1, rootKeys, error: "Gesamtbudget der Search-API-Pagination (90 Sekunden) überschritten" };
     }
-    const url = `${SEARCH_API_BASE}/search?customerId=${sellerId}&page.size=${pageSize}&page.number=${page}`;
+    const customerParam = opts.omitCustomerId ? "" : `customerId=${sellerId}&`;
+    const url = `${SEARCH_API_BASE}/search?${customerParam}page.size=${pageSize}&page.number=${page}`;
     let res: Response;
     try {
       res = await fetch(url, {

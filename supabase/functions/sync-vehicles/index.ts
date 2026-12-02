@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
     }
     const { data: accRows, error: accError } = await supabase
       .from("platform_accounts")
-      .select("account_key, label, seller_id, sort_order")
+      .select("account_key, label, seller_id, sort_order, username_secret_name, password_secret_name")
       .eq("platform", "mobile_de")
       .eq("is_active", true)
       .order("sort_order");
@@ -94,8 +94,28 @@ Deno.serve(async (req) => {
     const auth = basicAuth(SEARCH_USER, SEARCH_PASS);
     const fetched: Array<{ account: Record<string, string>; res: SellerAdsResult }> = [];
     for (const account of accounts) {
-      const res = await fetchSearchAds(account.seller_id, auth);
-      console.log(`Konto ${account.account_key} (${account.seller_id}): ${res.ads.length} Inserate${res.error ? `, Fehler: ${res.error}` : ""}`);
+      let res = await fetchSearchAds(account.seller_id, auth);
+      let via = "shared-search+customerId";
+      const denied = res.error && /Search-API (401|403|405)\b/.test(res.error);
+      if (denied && account.username_secret_name && account.password_secret_name) {
+        const u = Deno.env.get(account.username_secret_name);
+        const p = Deno.env.get(account.password_secret_name);
+        if (u && p) {
+          console.log(`Konto ${account.account_key}: gemeinsamer Zugang scheiterte (${res.error}), versuche Konto-Login ohne customerId`);
+          const own = await fetchSearchAds(account.seller_id, basicAuth(u, p), { omitCustomerId: true });
+          const sid = String(account.seller_id);
+          own.ads = own.ads.filter((ad) => {
+            const raw = (ad as { raw?: Record<string, unknown> }).raw;
+            const ms = raw?.mobileSellerId;
+            return ms == null || String(ms) === sid;
+          });
+          res = own;
+          via = "account-search-without-customerId";
+        } else {
+          console.log(`Konto ${account.account_key}: Konto-Secrets ${account.username_secret_name}/${account.password_secret_name} fehlen`);
+        }
+      }
+      console.log(`Konto ${account.account_key} (${account.seller_id}) via ${via}: ${res.ads.length} Inserate${res.error ? `, Fehler: ${res.error}` : ""}`);
       fetched.push({ account, res });
     }
     const totalAds = fetched.reduce((n, f) => n + f.res.ads.length, 0);
