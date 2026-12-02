@@ -1,6 +1,8 @@
-// Gemeinsame Abgleich-Logik: Portal (vehicles) ist führend, Mobile.de wird nur
-// noch verglichen. Es werden KEINE Fahrzeuge mehr angelegt oder überschrieben.
+// Gemeinsame Abgleich-Logik: Mobile.de ist führend. Das Portal zeigt nur an, was
+// auf Mobile.de steht: neue Inserate werden als Fahrzeug angelegt, Preis/Kilometer/
+// Daten übernommen (außer manual_overrides). Es wird nichts zu Mobile.de übertragen.
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { adToVehicle } from "./mobile-ad-to-vehicle.ts";
 
 export const MOBILE_MIME = "application/vnd.de.mobile.api+json";
 export const API_BASE = "https://services.mobile.de/seller-api";
@@ -277,6 +279,11 @@ export interface ReconcileResult {
   issues: number;
   pricesAdopted?: number;
   datesAdopted?: number;
+  mileageAdopted?: number;
+  /** Alle bei Mobile.de gefundenen (oder neu angelegten) Fahrzeug-IDs dieses Kontos. */
+  liveVehicleIds: string[];
+  vehiclesAdded: number;
+  vehiclesUpdated: number;
 }
 
 export interface ReconcileOptions {
@@ -298,6 +305,14 @@ export interface ReconcileOptions {
   adoptPrices?: boolean;
   /** Einstell-/Änderungsdatum der Inserate ins Portal übernehmen. */
   adoptDates?: boolean;
+  /** Kilometerstand von Mobile.de übernehmen (manual_overrides.mileage bleibt). */
+  adoptMileage?: boolean;
+  /** Inserate ohne Fahrzeug automatisch als Fahrzeug + Listing anlegen. */
+  createMissing?: boolean;
+  /** Quelle der Inserate (bestimmt, welche Nummer gespeichert wird). */
+  adSource?: "search-api" | "seller-api";
+  /** Neu angelegte Fahrzeuge als Unfallfahrzeug kategorisieren. */
+  accidentAccount?: boolean;
 }
 
 
@@ -442,6 +457,8 @@ export async function reconcile(
   const liveVehicleIds = new Set<string>();
   const priceAdoptions: Array<{ id: string; price: number; from: number }> = [];
   const dateAdoptions: Array<{ id: string; creation: string | null; modification: string | null }> = [];
+  const mileageAdoptions: Array<{ id: string; mileage: number }> = [];
+  const toCreate: SellerAd[] = [];
   let matched = 0;
   let accountMismatch = 0;
 
@@ -453,6 +470,10 @@ export async function reconcile(
       (listing?.vehicle_id ? vehicleById.get(String(listing.vehicle_id)) : undefined);
 
     if (!v && !listing) {
+      if (options.createMissing) {
+        toCreate.push(ad);
+        continue;
+      }
       issues.push({
         vehicle_id: null, mobile_ad_id: ad.mobileAdId, scope,
         issue_type: "orphan_ad", severity: "warning",
@@ -464,6 +485,9 @@ export async function reconcile(
     const ownerAccount = listing
       ? String(listing.account_key ?? "")
       : (v ? accountOfVehicle(String(v.id)) : null);
+
+    // Gefunden ist gefunden – unabhängig vom Konto nie als verkauft/fehlend werten.
+    if (v) liveVehicleIds.add(String(v.id));
 
     if (ownerAccount && ownerAccount !== accountKey) {
       accountMismatch++;
@@ -546,7 +570,12 @@ export async function reconcile(
       }
     }
     const mileageLocal = typeof v.mileage === "number" ? v.mileage : null;
-    if (ad.mileage !== null && mileageLocal !== null && Math.abs(ad.mileage - mileageLocal) >= 1) {
+    const mileageLocked = Object.prototype.hasOwnProperty.call(
+      (v.manual_overrides ?? {}) as Record<string, unknown>, "mileage",
+    );
+    if (ad.mileage !== null && options.adoptMileage && !mileageLocked && mileageLocal !== ad.mileage) {
+      mileageAdoptions.push({ id: String(v.id), mileage: Math.round(ad.mileage) });
+    } else if (ad.mileage !== null && mileageLocal !== null && Math.abs(ad.mileage - mileageLocal) >= 1) {
       issues.push({
         vehicle_id: v.id, mobile_ad_id: ad.mobileAdId, scope,
         issue_type: "mileage_drift", severity: "warning",
@@ -588,60 +617,8 @@ export async function reconcile(
       .in("id", vanishedVehicleIds);
   }
 
-  // Sichtbarkeit im Portal an Mobile.de koppeln: gefundene Fahrzeuge werden als
-  // "live" markiert, alle übrigen veröffentlichten Fahrzeuge bekommen einen
-  // Fehlt-seit-Zeitstempel. Die öffentliche Seite blendet sie nach Karenzzeit aus.
-  if (options.syncVisibility) {
-    const now = new Date().toISOString();
-    const liveList = [...liveVehicleIds];
-    if (liveList.length) {
-      const { error } = await supabase
-        .from("vehicles")
-        .update({ mobile_live_at: now, mobile_missing_since: null })
-        .in("id", liveList);
-      if (error) console.error("mobile_live_at konnte nicht gesetzt werden:", error.message);
-      // Bei Mobile.de wieder online, im Portal aber als verkauft markiert → Verkauft-Status aufheben.
-      const { error: soldError } = await supabase
-        .from("vehicles")
-        .update({ is_sold: false, sold_at: null })
-        .in("id", liveList)
-        .eq("is_sold", true);
-      if (soldError) console.error("Verkauft-Status konnte nicht aufgehoben werden:", soldError.message);
-      // Bei Mobile.de online, im Portal aber als zurückgezogen markiert → wieder sichtbar schalten.
-      const { error: reviveError } = await supabase
-        .from("vehicles")
-        .update({ publish_status: "published" })
-        .in("id", liveList)
-        .eq("publish_status", "unpublished");
-      if (reviveError) console.error("Status konnte nicht zurückgesetzt werden:", reviveError.message);
-    }
-    const { data: publishedRows } = await supabase
-      .from("vehicles")
-      .select("id")
-      .eq("is_test", false)
-      .is("archived_at", null)
-      .is("mobile_missing_since", null)
-      .or("publish_status.is.null,publish_status.in.(published,out_of_sync)");
-    const missingIds = ((publishedRows ?? []) as Array<{ id: string }>)
-      .map((r) => String(r.id))
-      .filter((id) => !liveVehicleIds.has(id));
-    if (missingIds.length) {
-      const { error } = await supabase
-        .from("vehicles")
-        .update({ mobile_missing_since: now })
-        .in("id", missingIds);
-      if (error) console.error("mobile_missing_since konnte nicht gesetzt werden:", error.message);
-      // Bei Mobile.de verschwundene Inserate gelten als verkauft.
-      const { error: soldError } = await supabase
-        .from("vehicles")
-        .update({ is_sold: true, sold_at: now })
-        .in("id", missingIds)
-        .eq("is_sold", false);
-      if (soldError) console.error("Verkauft-Markierung fehlgeschlagen:", soldError.message);
-      console.log(`Sichtbarkeit: ${liveList.length} Fahrzeuge live, ${missingIds.length} neu als "bei Mobile.de nicht gefunden" markiert und als verkauft gesetzt.`);
-    }
-  }
-
+  // Sichtbarkeit wird NICHT hier gesetzt, sondern nach dem Lesen aller Konten
+  // gemeinsam über applyVisibility() (Vereinigung der live-Fahrzeuge).
 
   // Preise von Mobile.de übernehmen (Mobile.de ist Preisquelle, solange das
   // Portal nicht pushen kann). Manuell gesetzte Preise bleiben unberührt.
@@ -680,6 +657,56 @@ export async function reconcile(
   }
   if (datesAdopted) console.log(`Inseratsdaten von Mobile.de übernommen: ${datesAdopted}`);
 
+  const updatedIds = new Set<string>();
+  for (const p of priceAdoptions) updatedIds.add(p.id);
+  for (const d of dateAdoptions) updatedIds.add(d.id);
+
+  // Kilometerstand von Mobile.de übernehmen
+  let mileageAdopted = 0;
+  for (const m of mileageAdoptions) {
+    const { error } = await supabase.from("vehicles").update({ mileage: m.mileage }).eq("id", m.id);
+    if (error) {
+      console.error(`Kilometerübernahme für ${m.id} fehlgeschlagen:`, error.message);
+      continue;
+    }
+    mileageAdopted++;
+    updatedIds.add(m.id);
+  }
+  if (mileageAdopted) console.log(`Kilometerstände von Mobile.de übernommen: ${mileageAdopted}`);
+
+  // Neue Inserate als Fahrzeug + Listing anlegen (Mobile.de ist führend)
+  let vehiclesAdded = 0;
+  for (const ad of toCreate) {
+    const row = adToVehicle(ad, options.adSource ?? "search-api", { accident: options.accidentAccount });
+    const { data: created, error } = await supabase
+      .from("vehicles").insert(row as never).select("id, mobile_de_id, detail_page_url").maybeSingle();
+    if (error || !created) {
+      console.error(`Fahrzeug für Inserat ${ad.mobileAdId} konnte nicht angelegt werden:`, error?.message);
+      issues.push({
+        vehicle_id: null, mobile_ad_id: ad.mobileAdId, scope,
+        issue_type: "orphan_ad", severity: "warning",
+        detail: `Inserat "${ad.title}" (Konto ${accountKey}) konnte nicht automatisch angelegt werden: ${error?.message ?? "unbekannt"}`,
+      });
+      continue;
+    }
+    const c = created as Record<string, unknown>;
+    const { error: lErr } = await supabase.from("listings").insert({
+      vehicle_id: c.id,
+      platform: "mobile_de",
+      account_key: accountKey,
+      external_ad_id: c.mobile_de_id ?? ad.mobileAdId,
+      external_url: c.detail_page_url ?? ad.detailPageUrl,
+      status: "live",
+      is_manual: false,
+      published_at: new Date().toISOString(),
+      last_checked_at: new Date().toISOString(),
+    } as never);
+    if (lErr) console.error(`Listing für ${c.id} konnte nicht angelegt werden:`, lErr.message);
+    vehiclesAdded++;
+    liveVehicleIds.add(String(c.id));
+  }
+  if (vehiclesAdded) console.log(`Neue Fahrzeuge von Mobile.de angelegt (Konto ${accountKey}): ${vehiclesAdded}`);
+
 
   // Alte offene Meldungen dieses Scopes schließen und neu schreiben
   await supabase
@@ -715,8 +742,63 @@ export async function reconcile(
     issues: uniqueIssues.length,
     pricesAdopted,
     datesAdopted,
+    mileageAdopted,
+    liveVehicleIds: [...liveVehicleIds],
+    vehiclesAdded,
+    vehiclesUpdated: updatedIds.size,
   };
 
+}
+
+/**
+ * Sichtbarkeit über ALLE Konten gemeinsam: liveIds ist die Vereinigung der bei
+ * Mobile.de gefundenen Fahrzeuge. Nur aufrufen, wenn alle Konten sauber gelesen wurden.
+ * Liefert die Anzahl neu als verkauft markierter Fahrzeuge.
+ */
+export async function applyVisibility(
+  supabase: SupabaseClient,
+  liveIds: Set<string>,
+  options: { markMissing: boolean },
+): Promise<{ live: number; markedSold: number; missing: number }> {
+  const now = new Date().toISOString();
+  const liveList = [...liveIds];
+  for (let i = 0; i < liveList.length; i += 200) {
+    const chunk = liveList.slice(i, i + 200);
+    const { error } = await supabase.from("vehicles")
+      .update({ mobile_live_at: now, mobile_missing_since: null, synced_at: now }).in("id", chunk);
+    if (error) console.error("mobile_live_at konnte nicht gesetzt werden:", error.message);
+    // Wieder online → Verkauft-Status aufheben bzw. wieder veröffentlichen.
+    const { error: soldError } = await supabase.from("vehicles")
+      .update({ is_sold: false, sold_at: null }).in("id", chunk).eq("is_sold", true).eq("is_test", false);
+    if (soldError) console.error("Verkauft-Status konnte nicht aufgehoben werden:", soldError.message);
+    const { error: reviveError } = await supabase.from("vehicles")
+      .update({ publish_status: "published" }).in("id", chunk).eq("publish_status", "unpublished").eq("is_test", false);
+    if (reviveError) console.error("Status konnte nicht zurückgesetzt werden:", reviveError.message);
+  }
+  if (!options.markMissing) return { live: liveList.length, markedSold: 0, missing: 0 };
+
+  const { data: publishedRows } = await supabase
+    .from("vehicles")
+    .select("id, is_sold")
+    .eq("is_test", false)
+    .is("archived_at", null)
+    .is("mobile_missing_since", null)
+    .or("publish_status.is.null,publish_status.in.(published,out_of_sync)");
+  const missing = ((publishedRows ?? []) as Array<{ id: string; is_sold: boolean }>)
+    .filter((r) => !liveIds.has(String(r.id)));
+  const missingIds = missing.map((r) => String(r.id));
+  let markedSold = 0;
+  for (let i = 0; i < missingIds.length; i += 200) {
+    const chunk = missingIds.slice(i, i + 200);
+    const { error } = await supabase.from("vehicles").update({ mobile_missing_since: now }).in("id", chunk);
+    if (error) console.error("mobile_missing_since konnte nicht gesetzt werden:", error.message);
+    const { data: soldRows, error: soldError } = await supabase.from("vehicles")
+      .update({ is_sold: true, sold_at: now }).in("id", chunk).eq("is_sold", false).select("id");
+    if (soldError) console.error("Verkauft-Markierung fehlgeschlagen:", soldError.message);
+    markedSold += (soldRows ?? []).length;
+  }
+  console.log(`Sichtbarkeit: ${liveList.length} live, ${missingIds.length} fehlend, ${markedSold} als verkauft markiert.`);
+  return { live: liveList.length, markedSold, missing: missingIds.length };
 }
 
 export function serviceClient() {

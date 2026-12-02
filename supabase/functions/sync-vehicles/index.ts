@@ -1,22 +1,17 @@
-// Reiner ABGLEICH mit Mobile.de (Seller-API). Legt KEINE Fahrzeuge mehr an und
-// überschreibt keine Felder — das Portal ist das führende System.
-// Läuft stündlich; Ergebnisse landen in mobile_reconciliation_issues.
+// Stündlicher Mobile.de-Abgleich. MOBILE.DE IST FÜHREND: das Portal zeigt nur an,
+// was auf Mobile.de steht, und überträgt nichts zu Mobile.de.
+// Liest alle aktiven Mobile.de-Konten aus platform_accounts über die Search-API
+// (Seller-API wird hier nicht aufgerufen), legt neue Inserate als Fahrzeug an,
+// übernimmt Preis/Kilometer/Daten und setzt Sichtbarkeit/Verkauft-Status über
+// die Vereinigung aller Konten.
 import { corsHeaders } from "../_shared/cors.ts";
 import {
-  API_BASE, basicAuth, fetchSearchAds, fetchSellerAds, reconcile, serviceClient,
+  applyVisibility, basicAuth, fetchSearchAds, reconcile, SellerAdsResult, serviceClient,
 } from "../_shared/mobile-reconcile.ts";
 
-const SELLER_ID = "451040";
-const MOBILE_USER =
-  Deno.env.get("MOBILE_DE_SELLER_USERNAME") ||
-  Deno.env.get("MOBILE_DE_USERNAME") || "";
-const MOBILE_PASS =
-  Deno.env.get("MOBILE_DE_SELLER_PASSWORD") ||
-  Deno.env.get("MOBILE_DE_PASSWORD") || "";
 const SEARCH_USER = Deno.env.get("MOBILE_DE_SEARCH_USERNAME") || "";
 const SEARCH_PASS = Deno.env.get("MOBILE_DE_SEARCH_PASSWORD") || "";
 const LOCK_NAME = "mobile-de-reconcile";
-
 
 Deno.serve(async (req) => {
   const dryRun = new URL(req.url).searchParams.get("dry") === "1";
@@ -77,73 +72,108 @@ Deno.serve(async (req) => {
   };
 
   try {
-    if (!MOBILE_USER || !MOBILE_PASS) {
-      finalStatus = "failed";
-      finalError = "Mobile.de Seller-API Zugangsdaten fehlen";
-      return json(500, { error: "Mobile.de Seller-API Zugangsdaten fehlen" });
+    if (!SEARCH_USER || !SEARCH_PASS) {
+      finalError = "Mobile.de Search-API Zugangsdaten fehlen";
+      return json(500, { error: finalError });
     }
-
-    console.log(`Reconcile start against ${API_BASE}/sellers/${SELLER_ID}/ads`);
-    let source = "seller-api";
-    let { ads, pages, error, rootKeys } = await fetchSellerAds(SELLER_ID, basicAuth(MOBILE_USER, MOBILE_PASS));
-    let listComplete = !error;
-
-    // Fallback: Seller-API lehnt die Zugangsdaten ab → öffentliche Search-API verwenden.
-    const authBlocked = !!error && /Seller-API (401|403)/.test(error);
-    if ((authBlocked || ads.length === 0) && SEARCH_USER && SEARCH_PASS) {
-      console.log(`Seller-API nicht nutzbar (${error ?? "keine Inserate"}) → Fallback auf Search-API`);
-      const fallback = await fetchSearchAds(SELLER_ID, basicAuth(SEARCH_USER, SEARCH_PASS));
-      if (fallback.ads.length > 0) {
-        source = "search-api";
-        ads = fallback.ads;
-        pages = fallback.pages;
-        rootKeys = fallback.rootKeys;
-        listComplete = !fallback.error;
-        error = [error ? `Seller-API nicht verfügbar (${error})` : null, fallback.error].filter(Boolean).join("; ") || undefined;
-      }
-    }
-
-
-    finalExtra = { pages_fetched: pages, vehicles_total: ads.length, stop_reason: error ? `partial: ${error}` : "complete" };
-    if (ads.length === 0) {
+    const { data: accRows, error: accError } = await supabase
+      .from("platform_accounts")
+      .select("account_key, label, seller_id, sort_order")
+      .eq("platform", "mobile_de")
+      .eq("is_active", true)
+      .order("sort_order");
+    if (accError) throw accError;
+    const accounts = ((accRows ?? []) as Array<Record<string, string>>).filter((a) => a.seller_id);
+    if (!accounts.length) {
       finalStatus = "skipped";
-      finalError = `Keine Inserate gelesen (Quelle: ${source}, Root-Keys: ${rootKeys.join(", ") || "keine"})${error ? `; ${error}` : ""}`;
+      finalError = "Keine aktiven Mobile.de-Konten in platform_accounts";
       return json(200, { ok: true, skipped: true, error: finalError });
     }
 
-    const { count: publishedCount, error: countError } = await supabase
-      .from("vehicles").select("id", { count: "exact", head: true }).eq("publish_status", "published");
+    // 1) Alle Konten lesen, bevor irgendetwas markiert wird.
+    const auth = basicAuth(SEARCH_USER, SEARCH_PASS);
+    const fetched: Array<{ account: Record<string, string>; res: SellerAdsResult }> = [];
+    for (const account of accounts) {
+      const res = await fetchSearchAds(account.seller_id, auth);
+      console.log(`Konto ${account.account_key} (${account.seller_id}): ${res.ads.length} Inserate${res.error ? `, Fehler: ${res.error}` : ""}`);
+      fetched.push({ account, res });
+    }
+    const totalAds = fetched.reduce((n, f) => n + f.res.ads.length, 0);
+    const pages = fetched.reduce((n, f) => n + f.res.pages, 0);
+    const badAccounts = fetched.filter((f) => f.res.error || f.res.ads.length === 0)
+      .map((f) => `${f.account.account_key}: ${f.res.error ?? "0 Inserate"}`);
+
+    if (totalAds === 0) {
+      finalStatus = "skipped";
+      finalError = `Keine Inserate gelesen; ${badAccounts.join("; ")}`;
+      finalExtra = { pages_fetched: pages, vehicles_total: 0, stop_reason: "no-ads" };
+      return json(200, { ok: true, skipped: true, error: finalError });
+    }
+
+    const { count: visibleCount, error: countError } = await supabase
+      .from("vehicles").select("id", { count: "exact", head: true })
+      .eq("is_test", false).is("archived_at", null).is("mobile_missing_since", null).eq("is_sold", false)
+      .or("publish_status.is.null,publish_status.in.(published,out_of_sync)");
     if (countError) throw countError;
-    const suspiciouslySmall = (publishedCount ?? 0) > 0 && ads.length < (publishedCount ?? 0) * 0.5;
-    const result = await reconcile(supabase, ads, "search", {
-      accountKey: "standard",
-      claimLegacyVehicles: true,
-      // Der Suchindex ist verzögert und kennt keine pausierten Inserate:
-      // aus Search-API-Daten niemals automatisch depublizieren.
-      allowUnpublish: source === "seller-api" && !suspiciouslySmall && !dryRun,
-      // Sichtbarkeit nur bei vollständig gelesener Liste anpassen.
-      syncVisibility: listComplete && !suspiciouslySmall && !dryRun,
-      // Mobile.de ist Preisquelle, solange das Portal nicht pushen kann.
-      adoptPrices: !suspiciouslySmall && !dryRun,
-      // Einstelldatum der Inserate übernehmen → "Neueste zuerst" wie bei Mobile.de.
-      adoptDates: !dryRun,
-    });
+    const suspiciouslySmall = (visibleCount ?? 0) > 0 && totalAds < (visibleCount ?? 0) * 0.5;
+    const markMissing = badAccounts.length === 0 && !suspiciouslySmall && !dryRun;
 
-    console.log(`Reconcile done (${source}): ${JSON.stringify(result)}`);
+    // 2) Je Konto abgleichen (anlegen, Preis/Kilometer/Daten übernehmen).
+    const liveVehicleIds = new Set<string>();
+    const perAccount: Record<string, unknown> = {};
+    let added = 0, updated = 0, issues = 0;
+    for (const { account, res } of fetched) {
+      if (res.ads.length === 0) continue;
+      const isStandard = account.account_key === "standard";
+      const result = await reconcile(supabase, res.ads, isStandard ? "search" : "accident", {
+        accountKey: account.account_key,
+        claimLegacyVehicles: isStandard,
+        allowUnpublish: false,
+        adoptPrices: !suspiciouslySmall && !dryRun,
+        adoptMileage: !suspiciouslySmall && !dryRun,
+        adoptDates: !dryRun,
+        createMissing: !dryRun,
+        adSource: "search-api",
+        accidentAccount: account.account_key === "unfall",
+      });
+      for (const id of result.liveVehicleIds) liveVehicleIds.add(id);
+      added += result.vehiclesAdded;
+      updated += result.vehiclesUpdated;
+      issues += result.issues;
+      const { liveVehicleIds: _ids, ...summary } = result;
+      perAccount[account.account_key] = summary;
+    }
 
-    finalStatus = suspiciouslySmall || error ? "success_with_warning" : "success";
-    finalError = suspiciouslySmall
-      ? `${source} lieferte nur ${ads.length} von ${publishedCount ?? 0} erwarteten Inseraten; Statusänderungen wurden übersprungen.`
-      : error;
+    // 3) Sichtbarkeit über beide Konten gemeinsam.
+    let markedSold = 0;
+    if (!dryRun) {
+      const vis = await applyVisibility(supabase, liveVehicleIds, { markMissing });
+      markedSold = vis.markedSold;
+    }
+    if (!markMissing) {
+      console.log(`Verkauft-/Ausblende-Markierungen übersprungen (${[
+        ...badAccounts, suspiciouslySmall ? `nur ${totalAds} von ${visibleCount} erwarteten Inseraten` : null,
+        dryRun ? "dry-run" : null,
+      ].filter(Boolean).join("; ")})`);
+    }
 
+    const warnings = [
+      ...badAccounts,
+      suspiciouslySmall ? `Nur ${totalAds} von ${visibleCount ?? 0} erwarteten Inseraten; Verkauft-Markierungen übersprungen.` : null,
+      badAccounts.length ? "Verkauft-Markierungen übersprungen." : null,
+    ].filter(Boolean).join("; ") || undefined;
+    finalStatus = warnings ? "success_with_warning" : "success";
+    finalError = warnings;
     finalExtra = {
       pages_fetched: pages,
-      vehicles_total: result.checked,
-      quality_issues_found: result.issues,
-      stop_reason: suspiciouslySmall ? "partial-result-protection" : error ? `partial: ${error}` : "complete",
+      vehicles_total: totalAds,
+      vehicles_added: added,
+      vehicles_updated: updated,
+      vehicles_marked_sold: markedSold,
+      quality_issues_found: issues,
+      stop_reason: markMissing ? "complete" : "partial-result-protection",
     };
-
-    return json(200, { ok: true, mode: "reconcile-only", warning: finalError, pages, ...result });
+    return json(200, { ok: true, mode: "mobile-leading", warning: warnings, totalAds, live: liveVehicleIds.size, added, updated, markedSold, perAccount });
   } catch (err) {
     const msg = String((err as Error).message || err);
     console.error("sync-vehicles reconcile fatal:", msg);
