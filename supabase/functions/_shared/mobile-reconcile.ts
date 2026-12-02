@@ -2,7 +2,7 @@
 // auf Mobile.de steht: neue Inserate werden als Fahrzeug angelegt, Preis/Kilometer/
 // Daten übernommen (außer manual_overrides). Es wird nichts zu Mobile.de übertragen.
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { adToVehicle } from "./mobile-ad-to-vehicle.ts";
+import { adImageUrls, adToVehicle } from "./mobile-ad-to-vehicle.ts";
 
 export const MOBILE_MIME = "application/vnd.de.mobile.api+json";
 export const API_BASE = "https://services.mobile.de/seller-api";
@@ -307,6 +307,8 @@ export interface ReconcileOptions {
   adoptDates?: boolean;
   /** Kilometerstand von Mobile.de übernehmen (manual_overrides.mileage bleibt). */
   adoptMileage?: boolean;
+  /** Bilder (image_urls + mobile_payload) von Mobile.de übernehmen (manual_overrides.image_urls bleibt). */
+  adoptImages?: boolean;
   /** Inserate ohne Fahrzeug automatisch als Fahrzeug + Listing anlegen. */
   createMissing?: boolean;
   /** Quelle der Inserate (bestimmt, welche Nummer gespeichert wird). */
@@ -350,7 +352,7 @@ export async function reconcile(
 
   const { data: rows } = await supabase
     .from("vehicles")
-    .select("id, title, mobile_ad_id, mobile_de_id, detail_page_url, price, mileage, publish_status, is_sold, sold_at, reserved_at, is_test, manual_overrides, creation_date, modification_date")
+    .select("id, title, mobile_ad_id, mobile_de_id, detail_page_url, price, mileage, publish_status, is_sold, sold_at, reserved_at, is_test, manual_overrides, creation_date, modification_date, image_urls")
     .eq("is_test", false);
   const vehicles = (rows ?? []) as Array<Record<string, unknown>>;
 
@@ -458,6 +460,7 @@ export async function reconcile(
   const priceAdoptions: Array<{ id: string; price: number; from: number }> = [];
   const dateAdoptions: Array<{ id: string; creation: string | null; modification: string | null }> = [];
   const mileageAdoptions: Array<{ id: string; mileage: number }> = [];
+  const imageAdoptions: Array<{ id: string; image_urls: string[]; mobile_payload: unknown }> = [];
   const toCreate: SellerAd[] = [];
   let matched = 0;
   let accountMismatch = 0;
@@ -573,6 +576,15 @@ export async function reconcile(
     const mileageLocked = Object.prototype.hasOwnProperty.call(
       (v.manual_overrides ?? {}) as Record<string, unknown>, "mileage",
     );
+    if (options.adoptImages && !Object.prototype.hasOwnProperty.call(
+      (v.manual_overrides ?? {}) as Record<string, unknown>, "image_urls",
+    )) {
+      const imgs = adImageUrls(ad);
+      const cur = Array.isArray(v.image_urls) ? (v.image_urls as unknown[]) : [];
+      if (imgs.length && (imgs.length !== cur.length || imgs.some((u, i) => u !== cur[i]))) {
+        imageAdoptions.push({ id: String(v.id), image_urls: imgs, mobile_payload: ad.raw });
+      }
+    }
     if (ad.mileage !== null && options.adoptMileage && !mileageLocked && mileageLocal !== ad.mileage) {
       mileageAdoptions.push({ id: String(v.id), mileage: Math.round(ad.mileage) });
     } else if (ad.mileage !== null && mileageLocal !== null && Math.abs(ad.mileage - mileageLocal) >= 1) {
@@ -672,6 +684,16 @@ export async function reconcile(
     mileageAdopted++;
     updatedIds.add(m.id);
   }
+  for (const im of imageAdoptions) {
+    const { error } = await supabase.from("vehicles")
+      .update({ image_urls: im.image_urls, mobile_payload: im.mobile_payload as never }).eq("id", im.id);
+    if (error) {
+      console.error(`Bildübernahme für ${im.id} fehlgeschlagen:`, error.message);
+      continue;
+    }
+    updatedIds.add(im.id);
+  }
+  if (imageAdoptions.length) console.log(`Bilder von Mobile.de übernommen: ${imageAdoptions.length}`);
   if (mileageAdopted) console.log(`Kilometerstände von Mobile.de übernommen: ${mileageAdopted}`);
 
   // Neue Inserate als Fahrzeug + Listing anlegen (Mobile.de ist führend)

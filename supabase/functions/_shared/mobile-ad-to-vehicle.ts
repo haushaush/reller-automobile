@@ -35,6 +35,16 @@ export function prettyTitle(ad: SellerAd): string {
   return combined.replace(/\s+/g, " ").trim();
 }
 
+/** Bildliste eines Inserats (größte verfügbare Variante je Bild). */
+export function adImageUrls(ad: SellerAd): string[] {
+  const r = (ad.raw ?? {}) as Row;
+  return Array.isArray(r.images)
+    ? (r.images as Row[])
+        .map((i) => str(i.xxxl ?? i.xxl ?? i.l ?? i.ref))
+        .filter((x): x is string => !!x)
+    : [];
+}
+
 export function adToVehicle(
   ad: SellerAd,
   source = "seller-api",
@@ -83,11 +93,7 @@ export function adToVehicle(
     damage_unrepaired: r.damageUnrepaired === true,
     description: typeof r.description === "string" ? r.description : null,
     detail_page_url: ad.detailPageUrl,
-    image_urls: Array.isArray(r.images)
-      ? (r.images as Row[])
-          .map((i) => str(i.xxxl ?? i.xxl ?? i.l ?? i.ref))
-          .filter((x): x is string => !!x)
-      : [],
+    image_urls: adImageUrls(ad),
     mobile_payload: r as never,
     is_sold: false,
     synced_at: new Date().toISOString(),

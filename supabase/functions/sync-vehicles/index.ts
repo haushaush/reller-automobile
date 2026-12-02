@@ -132,6 +132,7 @@ Deno.serve(async (req) => {
         adoptPrices: !suspiciouslySmall && !dryRun,
         adoptMileage: !suspiciouslySmall && !dryRun,
         adoptDates: !dryRun,
+        adoptImages: !suspiciouslySmall && !dryRun,
         createMissing: !dryRun,
         adSource: "search-api",
         accidentAccount: account.account_key === "unfall",
