@@ -156,6 +156,7 @@ Deno.serve(async (req) => {
         createMissing: !dryRun,
         adSource: "search-api",
         accidentAccount: account.account_key === "unfall",
+        claimedElsewhere: new Set(liveVehicleIds),
       });
       for (const id of result.liveVehicleIds) liveVehicleIds.add(id);
       added += result.vehiclesAdded;

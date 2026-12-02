@@ -317,6 +317,8 @@ export interface ReconcileOptions {
   adSource?: "search-api" | "seller-api";
   /** Neu angelegte Fahrzeuge als Unfallfahrzeug kategorisieren. */
   accidentAccount?: boolean;
+  /** Fahrzeug-IDs, die in diesem Lauf bereits einem Inserat eines anderen Kontos zugeordnet wurden. */
+  claimedElsewhere?: Set<string>;
 }
 
 
@@ -407,14 +409,23 @@ export async function reconcile(
     if (v) claimedVehicleIds.add(String(v.id));
   }
 
-  const findVehicleForAd = (ad: SellerAd): Record<string, unknown> | undefined => {
+  const claimedElsewhere = options.claimedElsewhere ?? new Set<string>();
+  // Jedes Fahrzeug höchstens einmal per Sprechtext vergeben.
+  const slugUsed = new Set<string>();
+  const findVehicleForAd = (ad: SellerAd): { v: Record<string, unknown>; viaSlug: boolean } | undefined => {
     const exact = exactVehicleForAd(ad);
-    if (exact) return exact;
+    if (exact) return { v: exact, viaSlug: false };
     if (!ad.detailPageUrl) return undefined;
     const url = String(ad.detailPageUrl).split("?")[0];
     const hit = bySlug.get(adSlug(url) ?? "");
-    return hit && !claimedVehicleIds.has(String(hit.id)) ? hit : undefined;
+    if (!hit) return undefined;
+    const id = String(hit.id);
+    if (claimedVehicleIds.has(id) || claimedElsewhere.has(id) || slugUsed.has(id)) return undefined;
+    slugUsed.add(id);
+    return { v: hit, viaSlug: true };
   };
+  const adExternalId = (ad: SellerAd) =>
+    (ad.detailPageUrl ? String(ad.detailPageUrl).split("?")[0].match(/(\d{6,})\.html$/)?.[1] : undefined) ?? ad.mobileAdId;
 
   // Kontozuordnung: mobile_de-Listings aller Konten
   const { data: listingRows } = await supabase
@@ -471,8 +482,16 @@ export async function reconcile(
   for (const ad of ads) {
     liveIds.add(ad.mobileAdId);
     const listing = listingByAdId.get(ad.mobileAdId);
-    const v = findVehicleForAd(ad) ??
+    const found = findVehicleForAd(ad);
+    const v = found?.v ??
       (listing?.vehicle_id ? vehicleById.get(String(listing.vehicle_id)) : undefined);
+    const viaSlug = found?.viaSlug ?? false;
+
+    // Fahrzeug gehört in diesem Lauf schon zu einem Inserat eines anderen Kontos → eigenes Fahrzeug.
+    if (v && claimedElsewhere.has(String(v.id)) && options.createMissing) {
+      toCreate.push(ad);
+      continue;
+    }
 
     if (!v && !listing) {
       if (options.createMissing) {
@@ -487,9 +506,48 @@ export async function reconcile(
       continue;
     }
 
-    const ownerAccount = listing
+    let ownerAccount = listing
       ? String(listing.account_key ?? "")
       : (v ? accountOfVehicle(String(v.id)) : null);
+
+    if (ownerAccount && ownerAccount !== accountKey && options.createMissing) {
+      if (v && !viaSlug && !claimedElsewhere.has(String(v.id))) {
+        // Exakter Treffer: Listing auf das aktuelle Konto umhängen (Mobile.de ist führend).
+        const q = supabase.from("listings").update({ account_key: accountKey } as never).eq("platform", "mobile_de");
+        const { error: mErr } = listing?.id
+          ? await q.eq("id", String(listing.id))
+          : await q.eq("vehicle_id", String(v.id)).eq("account_key", ownerAccount);
+        if (mErr) console.error(`Listing für ${v.id} konnte nicht umgehängt werden:`, mErr.message);
+        else {
+          console.log(`Listing für Fahrzeug ${v.id} von Konto ${ownerAccount} auf ${accountKey} umgehängt.`);
+          accountByVehicle.set(String(v.id), accountKey);
+          ownerAccount = accountKey;
+        }
+      } else {
+        toCreate.push(ad);
+        continue;
+      }
+    }
+
+    if (!ownerAccount && v && options.createMissing) {
+      // Fahrzeug ohne Konto: Listing für dieses Konto anlegen und normal weiterverarbeiten.
+      const { error: oErr } = await supabase.from("listings").insert({
+        vehicle_id: v.id,
+        platform: "mobile_de",
+        account_key: accountKey,
+        external_ad_id: adExternalId(ad),
+        external_url: ad.detailPageUrl ?? null,
+        status: "live",
+        is_manual: false,
+        published_at: new Date().toISOString(),
+        last_checked_at: new Date().toISOString(),
+      } as never);
+      if (oErr) console.error(`Listing für ${v.id} konnte nicht angelegt werden:`, oErr.message);
+      else {
+        accountByVehicle.set(String(v.id), accountKey);
+        ownerAccount = accountKey;
+      }
+    }
 
     // Gefunden ist gefunden – unabhängig vom Konto nie als verkauft/fehlend werten.
     if (v) liveVehicleIds.add(String(v.id));
