@@ -102,7 +102,6 @@ function nextHref(json: Record<string, unknown>): string | null {
 export async function fetchSellerAds(
   sellerId: string,
   auth: string,
-  opts: { omitCustomerId?: boolean } = {},
 ): Promise<SellerAdsResult> {
   const ads: SellerAd[] = [];
   const seen = new Set<string>();
@@ -207,6 +206,7 @@ export const SEARCH_API_BASE = "https://services.mobile.de/search-api";
 export async function fetchSearchAds(
   sellerId: string,
   auth: string,
+  opts: { omitCustomerId?: boolean } = {},
 ): Promise<SellerAdsResult> {
   const ads: SellerAd[] = [];
   const seen = new Set<string>();
